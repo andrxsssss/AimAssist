@@ -1,3 +1,5 @@
+// targetSdk recomendado: 34
+
 package com.venice.aimassist
 
 import android.Manifest
@@ -7,12 +9,10 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
-import android.content.ComponentName
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -30,6 +30,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.Settings
@@ -41,81 +42,96 @@ import android.view.accessibility.AccessibilityEvent
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import java.io.PrintWriter
 import java.io.StringWriter
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.system.exitProcess
 
 object Detector {
 
-    data class Target(val cx: Int, val cy: Int, val w: Int, val h: Int)
+    data class Target(
+        val centerX: Float,
+        val centerY: Float,
+        val width: Float,
+        val height: Float
+    )
 
-    const val WORK_WIDTH = 360f
-    private const val MIN_RUN = 7
-    private const val MAX_RUN = 44
-    private const val MAX_BAR_H = 7
+    private const val MIN_BAR_WIDTH = 10
+    private const val MAX_BAR_HEIGHT = 18
 
-    fun detect(src: Bitmap): Target? {
-        val sw = WORK_WIDTH.toInt()
-        val sh = (src.height * sw / src.width.toFloat()).toInt().coerceAtLeast(1)
-        val small = Bitmap.createScaledBitmap(src, sw, sh, true)
-        val px = IntArray(sw * sh)
-        small.getPixels(px, 0, sw, 0, 0, sw, sh)
-        small.recycle()
+    fun detect(pixels: IntArray, width: Int, height: Int): Target? {
+        return try {
+            if (width < 2 || height < 2 || pixels.size < width * height) return null
 
-        val y0 = (sh * 0.08f).toInt()
-        val y1 = (sh * 0.82f).toInt()
-        val cxScreen = sw / 2f
-        val cyScreen = sh / 2f
+            val screenCenterX = width / 2f
+            val screenCenterY = height / 2f
+            var bestTarget: Target? = null
+            var bestScore = Float.MAX_VALUE
 
-        var best: Target? = null
-        var bestScore = Float.MAX_VALUE
+            var y = 0
+            while (y < height) {
+                var x = 0
 
-        var y = y0
-        while (y < y1) {
-            var x = 0
-            while (x < sw) {
-                if (!isHp(px[y * sw + x])) {
-                    x++
-                    continue
-                }
-                var x2 = x
-                while (x2 < sw && isHp(px[y * sw + x2])) x2++
-                val run = x2 - x
-                if (run in MIN_RUN..MAX_RUN) {
-                    val midX = (x + x2) / 2
-                    var hgt = 0
-                    var yy = y
-                    while (yy < y1 && isHp(px[yy * sw + midX])) {
-                        hgt++
-                        yy++
+                while (x < width) {
+                    if (!isRed(pixels[y * width + x])) {
+                        x++
+                        continue
                     }
-                    if (hgt in 2..MAX_BAR_H) {
-                        val cx = (x + x2) / 2f
-                        val headY = (yy + hgt * 2).toFloat()
-                        val dx = (cx - cxScreen) / cxScreen
-                        val dy = (headY - cyScreen) / cyScreen
-                        val score = dx * dx + dy * dy * 1.8f
+
+                    val startX = x
+                    while (x < width && isRed(pixels[y * width + x])) x++
+
+                    val barWidth = x - startX
+                    if (barWidth >= MIN_BAR_WIDTH) {
+                        val centerX = startX + barWidth / 2f
+                        var barHeight = 1
+
+                        while (
+                            y + barHeight < height &&
+                            barHeight < MAX_BAR_HEIGHT &&
+                            isRed(pixels[(y + barHeight) * width + centerX.toInt()])
+                        ) {
+                            barHeight++
+                        }
+
+                        val centerY = y + barHeight / 2f
+                        val dx = centerX - screenCenterX
+                        val dy = centerY - screenCenterY
+                        val score = dx * dx + dy * dy
+
                         if (score < bestScore) {
                             bestScore = score
-                            best = Target(cx.toInt(), headY.toInt(), run, hgt)
+                            bestTarget = Target(
+                                centerX = centerX,
+                                centerY = centerY,
+                                width = barWidth.toFloat(),
+                                height = barHeight.toFloat()
+                            )
                         }
                     }
                 }
-                x = x2 + 1
+
+                y++
             }
-            y++
+
+            bestTarget
+        } catch (_: Throwable) {
+            null
         }
-        return best
     }
 
-    private fun isHp(c: Int): Boolean {
-        val r = (c shr 16) and 0xFF
-        val g = (c shr 8) and 0xFF
-        val b = c and 0xFF
-        return r > 135 && g < 95 && b < 95 && (r - g) > 55 && (r - b) > 55
+    private fun isRed(color: Int): Boolean {
+        val r = (color shr 16) and 0xFF
+        val g = (color shr 8) and 0xFF
+        val b = color and 0xFF
+        return r >= 140 && g <= 110 && b <= 110 && r - g >= 55 && r - b >= 55
     }
 }
 
@@ -124,37 +140,58 @@ class OverlayView(context: Context) : View(context) {
     @Volatile
     var target: Detector.Target? = null
         set(value) {
-            if (value?.cx == field?.cx && value?.cy == field?.cy) return
             field = value
             postInvalidateOnAnimation()
         }
 
-    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    @Volatile
+    var captureWidth = 1
+
+    @Volatile
+    var captureHeight = 1
+
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+    }
 
     init {
-        setLayerType(LAYER_TYPE_HARDWARE, null)
         isClickable = false
+        isFocusable = false
+        setLayerType(LAYER_TYPE_HARDWARE, null)
     }
 
     override fun onDraw(canvas: Canvas) {
-        val cx = width / 2f
-        val cy = height / 2f
+        super.onDraw(canvas)
 
-        p.style = Paint.Style.STROKE
-        p.strokeWidth = 2.5f
-        p.color = Color.parseColor("#00E5FF")
-        canvas.drawCircle(cx, cy, 15f, p)
-        canvas.drawLine(cx - 26f, cy, cx - 8f, cy, p)
-        canvas.drawLine(cx + 8f, cy, cx + 26f, cy, p)
-        canvas.drawLine(cx, cy - 26f, cx, cy - 8f, p)
-        canvas.drawLine(cx, cy + 8f, cx, cy + 26f, p)
+        val centerX = width / 2f
+        val centerY = height / 2f
 
-        val t = target ?: return
-        val k = width / Detector.WORK_WIDTH
-        p.color = Color.parseColor("#FFD60A")
+        paint.color = Color.CYAN
+        paint.strokeWidth = 3f
+        canvas.drawCircle(centerX, centerY, 18f, paint)
+        canvas.drawLine(centerX - 34f, centerY, centerX - 9f, centerY, paint)
+        canvas.drawLine(centerX + 9f, centerY, centerX + 34f, centerY, paint)
+        canvas.drawLine(centerX, centerY - 34f, centerX, centerY - 9f, paint)
+        canvas.drawLine(centerX, centerY + 9f, centerX, centerY + 34f, paint)
+
+        val currentTarget = target ?: return
+        val scaleX = width / captureWidth.coerceAtLeast(1).toFloat()
+        val scaleY = height / captureHeight.coerceAtLeast(1).toFloat()
+
+        val targetX = currentTarget.centerX * scaleX
+        val targetY = currentTarget.centerY * scaleY
+        val halfWidth = (currentTarget.width * scaleX / 2f) + 12f
+        val halfHeight = (currentTarget.height * scaleY / 2f) + 18f
+
+        paint.color = Color.YELLOW
+        paint.strokeWidth = 3f
         canvas.drawRect(
-            t.cx * k - 22f, t.cy * k - 32f,
-            t.cx * k + 22f, t.cy * k + 10f, p
+            targetX - halfWidth,
+            targetY - halfHeight,
+            targetX + halfWidth,
+            targetY + halfHeight,
+            paint
         )
     }
 }
@@ -164,11 +201,13 @@ class AimAccessibilityService : AccessibilityService() {
     companion object {
         @Volatile
         var instance: AimAccessibilityService? = null
-        val busy = AtomicBoolean(false)
+
+        private val gestureBusy = AtomicBoolean(false)
     }
 
     override fun onServiceConnected() {
         instance = this
+        MainActivity.appendLog(this, "Accesibilidad conectada")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
@@ -180,319 +219,687 @@ class AimAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    fun drag(dx: Float, dy: Float, durationMs: Long = 32) {
-        if (!busy.compareAndSet(false, true)) return
+    fun drag(deltaX: Float, deltaY: Float) {
+        if (!gestureBusy.compareAndSet(false, true)) return
 
-        val w = resources.displayMetrics.widthPixels
-        val h = resources.displayMetrics.heightPixels
-        val sx = w / 2f
-        val sy = h * 0.66f
+        try {
+            val screen = getScreenSize()
+            val startX = screen.first / 2f
+            val startY = screen.second * 0.62f
 
-        val path = Path().apply {
-            moveTo(sx, sy)
-            lineTo(sx + dx, sy + dy)
+            val path = Path().apply {
+                moveTo(startX, startY)
+                lineTo(startX + deltaX, startY + deltaY)
+            }
+
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0, 40))
+                .build()
+
+            val started = dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        gestureBusy.set(false)
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        gestureBusy.set(false)
+                    }
+                },
+                null
+            )
+
+            if (!started) gestureBusy.set(false)
+        } catch (t: Throwable) {
+            gestureBusy.set(false)
+            MainActivity.appendLog(this, "Gesto falló\n${MainActivity.stackTrace(t)}")
         }
+    }
 
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
-            .build()
+    private fun getScreenSize(): Pair<Int, Int> {
+        return try {
+            val wm = getSystemService(WindowManager::class.java)
 
-        dispatchGesture(gesture, object : GestureResultCallback() {
-            override fun onCompleted(g: GestureDescription?) {
-                busy.set(false)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = wm.currentWindowMetrics.bounds
+                Pair(bounds.width().coerceAtLeast(1), bounds.height().coerceAtLeast(1))
+            } else {
+                @Suppress("DEPRECATION")
+                val metrics = DisplayMetrics().also {
+                    wm.defaultDisplay.getRealMetrics(it)
+                }
+                Pair(metrics.widthPixels.coerceAtLeast(1), metrics.heightPixels.coerceAtLeast(1))
             }
-
-            override fun onCancelled(g: GestureDescription?) {
-                busy.set(false)
-            }
-        }, null)
+        } catch (_: Throwable) {
+            Pair(1, 1)
+        }
     }
 }
 
 class OverlayService : Service() {
 
     companion object {
-        const val EXTRA_RESULT_CODE = "rc"
-        const val EXTRA_RESULT_DATA = "rd"
-        private const val CAPTURE_WIDTH = 480
-        private const val FRAME_MS = 60L
-        private const val MAX_STEP = 70f
-        private const val DEADZONE = 8f
-        private const val GAIN = 0.35f
+        const val EXTRA_RESULT_CODE = "result_code"
+        const val EXTRA_RESULT_DATA = "result_data"
+
+        private const val MAX_CAPTURE_WIDTH = 480
+        private const val FRAME_INTERVAL_MS = 80L
+        private const val DEAD_ZONE = 10f
+        private const val MAX_MOVE = 65f
+        private const val MOVE_GAIN = 0.30f
     }
 
-    private var projection: MediaProjection? = null
+    private val serviceHandler = Handler(Looper.getMainLooper())
+    private val analyzing = AtomicBoolean(false)
+
+    private var windowManager: WindowManager? = null
+    private var overlayView: OverlayView? = null
+    private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
-    private var reader: ImageReader? = null
-    private var overlay: OverlayView? = null
-    private var wm: WindowManager? = null
-    private var thread: HandlerThread? = null
-    private var buffer: Bitmap? = null
-    private var lastFrame = 0L
-    private val working = AtomicBoolean(false)
+    private var imageReader: ImageReader? = null
+    private var frameThread: HandlerThread? = null
+    private var frameHandler: Handler? = null
+    private var displayManager: DisplayManager? = null
+    private var displayListener: DisplayManager.DisplayListener? = null
+
+    private var reusableBitmap: android.graphics.Bitmap? = null
+    private var reusablePixels = IntArray(0)
+    private var bitmapWidth = 0
+    private var bitmapHeight = 0
+    private var pixelWidth = 0
+    private var pixelHeight = 0
+
+    private var lastFrameTime = 0L
+    private var captureWidth = 0
+    private var captureHeight = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        MainActivity.appendAimLog(this, "Servicio: recibió intent")
-
-        val code = intent?.getIntExtra(EXTRA_RESULT_CODE, -1) ?: -1
-        val data = intent?.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
-        if (code < 0 || data == null) {
-            MainActivity.appendAimLog(this, "Servicio: intent de proyección inválido")
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        if (!startInForeground()) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
+        MainActivity.appendLog(this, "E1: servicio recibió intent")
 
         try {
-            wm = getSystemService(WindowManager::class.java)
-            val windowManager = wm
-            if (windowManager == null) {
-                MainActivity.appendAimLog(this, "Servicio: WindowManager es null")
-                stopSelf()
+            if (!Settings.canDrawOverlays(this)) {
+                fail("E1: permiso de superposición no concedido")
+                return START_NOT_STICKY
+            }
+            MainActivity.appendLog(this, "E1: permiso de superposición ok")
+
+            if (AimAccessibilityService.instance == null) {
+                fail("E2: accesibilidad no conectada")
+                return START_NOT_STICKY
+            }
+            MainActivity.appendLog(this, "E2: accesibilidad conectada")
+
+            val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, -1) ?: -1
+            val resultData = intent?.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
+
+            if (resultCode == -1 || resultData == null) {
+                fail("E3: permiso de captura inválido")
+                return START_NOT_STICKY
+            }
+            MainActivity.appendLog(this, "E3: permiso de captura recibido")
+
+            if (!startForegroundSafely()) {
                 return START_NOT_STICKY
             }
 
-            val metrics = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            windowManager.defaultDisplay?.getRealMetrics(metrics)
-
-            val view = OverlayView(this)
-            val lp = WindowManager.LayoutParams(
-                metrics.widthPixels,
-                metrics.heightPixels,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.TOP or Gravity.START
-            }
-
-            try {
-                windowManager.addView(view, lp)
-                overlay = view
-                MainActivity.appendAimLog(this, "Servicio: addView ok")
+            val projectionManager = getSystemService(MediaProjectionManager::class.java)
+            mediaProjection = try {
+                projectionManager?.getMediaProjection(resultCode, resultData)
             } catch (t: Throwable) {
-                MainActivity.appendAimLog(
-                    this,
-                    "Servicio: addView falló\n${MainActivity.throwableToString(t)}"
-                )
-                stopSelf()
+                MainActivity.appendLog(this, "E5: getMediaProjection falló\n${MainActivity.stackTrace(t)}")
+                null
+            }
+
+            val projection = mediaProjection
+            if (projection == null) {
+                fail("E5: no se obtuvo la proyección")
                 return START_NOT_STICKY
             }
 
-            val capH = (metrics.heightPixels * CAPTURE_WIDTH /
-                metrics.widthPixels.toFloat()).toInt()
+            MainActivity.appendLog(this, "E5: proyección obtenida")
 
-            val ht = HandlerThread("frames").also { it.start() }
-            thread = ht
-            val handler = Handler(ht.looper)
+            startFrameThread()
 
-            val mpm = getSystemService(MediaProjectionManager::class.java)
-            val proj = try {
-                mpm?.getMediaProjection(code, data)
-            } catch (t: Throwable) {
-                MainActivity.appendAimLog(
-                    this,
-                    "Servicio: getMediaProjection falló\n${MainActivity.throwableToString(t)}"
-                )
-                stopSelf()
-                return START_NOT_STICKY
-            }
-
-            if (proj == null) {
-                MainActivity.appendAimLog(this, "Servicio: MediaProjection es null")
-                stopSelf()
-                return START_NOT_STICKY
-            }
-
-            projection = proj
-
-            proj.registerCallback(object : MediaProjection.Callback() {
+            projection.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
-                    MainActivity.appendAimLog(this@OverlayService, "Servicio: proyección detenida")
+                    MainActivity.appendLog(this@OverlayService, "Proyección detenida por Android")
                     stopSelf()
                 }
-            }, handler)
+            }, frameHandler)
 
-            reader = ImageReader.newInstance(
-                CAPTURE_WIDTH,
-                capH,
-                PixelFormat.RGBA_8888,
-                2
-            ).also { r ->
-                r.setOnImageAvailableListener({ ir -> onFrame(ir) }, handler)
-            }
-
-            try {
-                virtualDisplay = proj.createVirtualDisplay(
-                    "aim",
-                    CAPTURE_WIDTH,
-                    capH,
-                    metrics.densityDpi,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                    reader?.surface,
-                    null,
-                    handler
-                )
-                MainActivity.appendAimLog(this, "Servicio: proyección ok")
-            } catch (t: Throwable) {
-                MainActivity.appendAimLog(
-                    this,
-                    "Servicio: createVirtualDisplay falló\n${MainActivity.throwableToString(t)}"
-                )
-                stopSelf()
+            if (!addOverlaySafely()) {
                 return START_NOT_STICKY
             }
 
-            return START_STICKY
+            installDisplayListener()
+
+            if (!updateCaptureForCurrentScreen()) {
+                return START_NOT_STICKY
+            }
+
+            return START_NOT_STICKY
         } catch (t: Throwable) {
-            MainActivity.appendAimLog(
-                this,
-                "Servicio: error de arranque\n${MainActivity.throwableToString(t)}"
-            )
-            stopSelf()
+            MainActivity.appendLog(this, "Arranque inesperado\n${MainActivity.stackTrace(t)}")
+            fail("Error al iniciar")
             return START_NOT_STICKY
         }
     }
 
-    private fun onFrame(ir: ImageReader) {
-        val image = ir.acquireLatestImage() ?: return
-        val now = SystemClock.elapsedRealtime()
-        if (working.get() || now - lastFrame < FRAME_MS) {
-            image.close()
-            return
-        }
-
-        lastFrame = now
-        working.set(true)
-
-        try {
-            val plane = image.planes[0]
-            val rowStride = plane.rowStride
-            val pixelStride = plane.pixelStride
-            val w = image.width
-            val h = image.height
-
-            val paddedWidth = rowStride / pixelStride
-            var buf = buffer
-            if (buf == null || buf.width != paddedWidth || buf.height != h) {
-                buf?.recycle()
-                buf = Bitmap.createBitmap(paddedWidth, h, Bitmap.Config.ARGB_8888)
-                buffer = buf
-            }
-
-            buf.copyPixelsFromBuffer(plane.buffer)
-
-            val frame = if (paddedWidth != w) {
-                Bitmap.createBitmap(buf, 0, 0, w, h)
-            } else {
-                buf
-            }
-
-            val target = Detector.detect(frame)
-            overlay?.target = target
-
-            if (target != null) steer(target)
-        } finally {
-            image.close()
-            working.set(false)
-        }
-    }
-
-    private fun steer(t: Detector.Target) {
-        val acc = AimAccessibilityService.instance ?: return
-        val w = resources.displayMetrics.widthPixels.toFloat()
-        val h = resources.displayMetrics.heightPixels.toFloat()
-
-        var dx = -((t.cx / Detector.WORK_WIDTH) - 0.5f) * w * GAIN
-        var dy = -((t.cy / Detector.WORK_WIDTH) - 0.5f) * h * GAIN
-
-        if (kotlin.math.abs(dx) < DEADZONE) dx = 0f
-        if (kotlin.math.abs(dy) < DEADZONE) dy = 0f
-        if (dx == 0f && dy == 0f) return
-
-        dx = dx.coerceIn(-MAX_STEP, MAX_STEP)
-        dy = dy.coerceIn(-MAX_STEP, MAX_STEP)
-        acc.drag(dx, dy)
-    }
-
-    private fun startInForeground(): Boolean {
+    private fun startForegroundSafely(): Boolean {
         return try {
-            val id = "aim_channel"
-            val nm = getSystemService(NotificationManager::class.java)
+            val channelId = "aim_assist_capture"
+            val notificationManager = getSystemService(NotificationManager::class.java)
 
             try {
-                nm.createNotificationChannel(
+                notificationManager.createNotificationChannel(
                     NotificationChannel(
-                        id,
+                        channelId,
                         "Aim Assist",
                         NotificationManager.IMPORTANCE_LOW
                     )
                 )
             } catch (t: Throwable) {
-                MainActivity.appendAimLog(
-                    this,
-                    "Servicio: createNotificationChannel falló\n${MainActivity.throwableToString(t)}"
-                )
+                MainActivity.appendLog(this, "E4: canal falló\n${MainActivity.stackTrace(t)}")
             }
 
-            val notif: Notification = try {
-                Notification.Builder(this, id)
-                    .setContentTitle("Aim Assist activo")
+            val notification = try {
+                Notification.Builder(this, channelId)
                     .setSmallIcon(android.R.drawable.ic_menu_view)
+                    .setContentTitle("Aim Assist activo")
+                    .setContentText("Captura y superposición activas")
+                    .setOngoing(true)
                     .build()
             } catch (t: Throwable) {
-                MainActivity.appendAimLog(
-                    this,
-                    "Servicio: armado de Notification falló\n${MainActivity.throwableToString(t)}"
-                )
+                MainActivity.appendLog(this, "E4: notificación falló\n${MainActivity.stackTrace(t)}")
+                fail("E4: no se pudo crear notificación")
                 return false
             }
 
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     startForeground(
-                        1,
-                        notif,
+                        1001,
+                        notification,
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                     )
                 } else {
-                    startForeground(1, notif)
+                    startForeground(1001, notification)
                 }
 
-                MainActivity.appendAimLog(this, "Servicio: foreground ok")
+                MainActivity.appendLog(this, "E4: foreground mediaProjection ok")
                 true
             } catch (t: Throwable) {
-                MainActivity.appendAimLog(
-                    this,
-                    "Servicio: startForeground falló\n${MainActivity.throwableToString(t)}"
-                )
+                MainActivity.appendLog(this, "E4: startForeground falló\n${MainActivity.stackTrace(t)}")
+                fail("E4: foreground falló")
                 false
             }
         } catch (t: Throwable) {
-            MainActivity.appendAimLog(
-                this,
-                "Servicio: preparación de foreground falló\n${MainActivity.throwableToString(t)}"
-            )
+            MainActivity.appendLog(this, "E4: error\n${MainActivity.stackTrace(t)}")
+            fail("E4: error de foreground")
             false
         }
     }
 
+    private fun startFrameThread() {
+        try {
+            if (frameThread != null) return
+
+            frameThread = HandlerThread("AimAssistFrames").also {
+                it.start()
+                frameHandler = Handler(it.looper)
+            }
+        } catch (t: Throwable) {
+            MainActivity.appendLog(this, "Hilo de frames falló\n${MainActivity.stackTrace(t)}")
+        }
+    }
+
+    private fun addOverlaySafely(): Boolean {
+        if (!Settings.canDrawOverlays(this)) {
+            fail("E6: permiso de superposición denegado")
+            return false
+        }
+
+        return try {
+            val wm = getSystemService(WindowManager::class.java)
+            if (wm == null) {
+                fail("E6: WindowManager no disponible")
+                return false
+            }
+
+            windowManager = wm
+
+            val view = OverlayView(this)
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+            }
+
+            try {
+                wm.addView(view, params)
+                overlayView = view
+                MainActivity.appendLog(this, "E6: overlay agregado")
+                true
+            } catch (t: Throwable) {
+                MainActivity.appendLog(this, "E6: addView falló\n${MainActivity.stackTrace(t)}")
+                fail("E6: addView falló")
+                false
+            }
+        } catch (t: Throwable) {
+            MainActivity.appendLog(this, "E6: error\n${MainActivity.stackTrace(t)}")
+            fail("E6: error de overlay")
+            false
+        }
+    }
+
+    private fun updateCaptureForCurrentScreen(): Boolean {
+        val projection = mediaProjection ?: run {
+            fail("E7: proyección no disponible")
+            return false
+        }
+
+        val handler = frameHandler ?: run {
+            fail("E7: hilo no disponible")
+            return false
+        }
+
+        return try {
+            val screen = getScreenSize()
+            val newWidth = minOf(MAX_CAPTURE_WIDTH, screen.first)
+            val newHeight = (
+                screen.second.toFloat() / screen.first.coerceAtLeast(1) * newWidth
+                ).toInt().coerceAtLeast(1)
+
+            if (
+                virtualDisplay != null &&
+                newWidth == captureWidth &&
+                newHeight == captureHeight
+            ) {
+                return true
+            }
+
+            val newReader = ImageReader.newInstance(
+                newWidth,
+                newHeight,
+                PixelFormat.RGBA_8888,
+                2
+            )
+
+            newReader.setOnImageAvailableListener({ source ->
+                processFrame(source)
+            }, handler)
+
+            val previousReader = imageReader
+            val previousDisplay = virtualDisplay
+
+            if (previousDisplay == null) {
+                val display = try {
+                    projection.createVirtualDisplay(
+                        "AimAssistCapture",
+                        newWidth,
+                        newHeight,
+                        resources.displayMetrics.densityDpi,
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                        newReader.surface,
+                        null,
+                        handler
+                    )
+                } catch (t: Throwable) {
+                    MainActivity.appendLog(
+                        this,
+                        "E7: createVirtualDisplay falló\n${MainActivity.stackTrace(t)}"
+                    )
+                    null
+                }
+
+                if (display == null) {
+                    try {
+                        newReader.close()
+                    } catch (_: Throwable) {
+                    }
+                    fail("E7: display virtual falló")
+                    return false
+                }
+
+                virtualDisplay = display
+                imageReader = newReader
+            } else {
+                val resized = try {
+                    previousDisplay.resize(
+                        newWidth,
+                        newHeight,
+                        resources.displayMetrics.densityDpi
+                    )
+                    previousDisplay.setSurface(newReader.surface)
+                    true
+                } catch (t: Throwable) {
+                    MainActivity.appendLog(
+                        this,
+                        "Resize de display virtual falló\n${MainActivity.stackTrace(t)}"
+                    )
+                    false
+                }
+
+                if (resized) {
+                    imageReader = newReader
+                    try {
+                        previousReader?.close()
+                    } catch (_: Throwable) {
+                    }
+                } else {
+                    try {
+                        previousDisplay.release()
+                    } catch (_: Throwable) {
+                    }
+                    virtualDisplay = null
+
+                    try {
+                        previousReader?.close()
+                    } catch (_: Throwable) {
+                    }
+
+                    val recreatedDisplay = try {
+                        projection.createVirtualDisplay(
+                            "AimAssistCapture",
+                            newWidth,
+                            newHeight,
+                            resources.displayMetrics.densityDpi,
+                            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                            newReader.surface,
+                            null,
+                            handler
+                        )
+                    } catch (t: Throwable) {
+                        MainActivity.appendLog(
+                            this,
+                            "Recrear display virtual falló\n${MainActivity.stackTrace(t)}"
+                        )
+                        null
+                    }
+
+                    if (recreatedDisplay == null) {
+                        try {
+                            newReader.close()
+                        } catch (_: Throwable) {
+                        }
+                        fail("E7: no se pudo recrear captura")
+                        return false
+                    }
+
+                    virtualDisplay = recreatedDisplay
+                    imageReader = newReader
+                }
+            }
+
+            captureWidth = newWidth
+            captureHeight = newHeight
+            overlayView?.captureWidth = newWidth
+            overlayView?.captureHeight = newHeight
+            overlayView?.postInvalidateOnAnimation()
+
+            MainActivity.appendLog(this, "E7: captura ${newWidth}x$newHeight")
+            true
+        } catch (t: Throwable) {
+            MainActivity.appendLog(this, "E7: error\n${MainActivity.stackTrace(t)}")
+            fail("E7: error de captura")
+            false
+        }
+    }
+
+    private fun processFrame(reader: ImageReader) {
+        val image = try {
+            reader.acquireLatestImage()
+        } catch (_: Throwable) {
+            null
+        } ?: return
+
+        val ownsAnalyzingFlag = analyzing.compareAndSet(false, true)
+        if (!ownsAnalyzingFlag) {
+            try {
+                image.close()
+            } catch (_: Throwable) {
+            }
+            return
+        }
+
+        try {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastFrameTime < FRAME_INTERVAL_MS) return
+            lastFrameTime = now
+
+            val plane = image.planes.firstOrNull() ?: return
+            val actualWidth = image.width
+            val actualHeight = image.height
+            val pixelStride = plane.pixelStride
+            val paddedWidth = plane.rowStride / pixelStride
+
+            ensureReusableBitmap(paddedWidth, actualHeight)
+            ensureReusablePixels(actualWidth, actualHeight)
+
+            val bitmap = reusableBitmap ?: return
+
+            try {
+                plane.buffer.rewind()
+                bitmap.copyPixelsFromBuffer(plane.buffer)
+                bitmap.getPixels(
+                    reusablePixels,
+                    0,
+                    actualWidth,
+                    0,
+                    0,
+                    actualWidth,
+                    actualHeight
+                )
+
+                val target = Detector.detect(
+                    reusablePixels,
+                    actualWidth,
+                    actualHeight
+                )
+
+                overlayView?.target = target
+
+                if (target != null) {
+                    steer(target, actualWidth, actualHeight)
+                }
+            } catch (t: Throwable) {
+                MainActivity.appendLog(this, "Frame falló\n${MainActivity.stackTrace(t)}")
+            }
+        } catch (t: Throwable) {
+            MainActivity.appendLog(this, "Proceso de frame falló\n${MainActivity.stackTrace(t)}")
+        } finally {
+            try {
+                image.close()
+            } catch (_: Throwable) {
+            }
+
+            if (ownsAnalyzingFlag) {
+                analyzing.set(false)
+            }
+        }
+    }
+
+    private fun ensureReusableBitmap(width: Int, height: Int) {
+        if (
+            reusableBitmap != null &&
+            bitmapWidth == width &&
+            bitmapHeight == height
+        ) {
+            return
+        }
+
+        try {
+            reusableBitmap?.recycle()
+        } catch (_: Throwable) {
+        }
+
+        reusableBitmap = android.graphics.Bitmap.createBitmap(
+            width,
+            height,
+            android.graphics.Bitmap.Config.ARGB_8888
+        )
+        bitmapWidth = width
+        bitmapHeight = height
+    }
+
+    private fun ensureReusablePixels(width: Int, height: Int) {
+        if (pixelWidth == width && pixelHeight == height && reusablePixels.isNotEmpty()) {
+            return
+        }
+
+        reusablePixels = IntArray(width * height)
+        pixelWidth = width
+        pixelHeight = height
+    }
+
+    private fun steer(target: Detector.Target, frameWidth: Int, frameHeight: Int) {
+        try {
+            val accessibility = AimAccessibilityService.instance ?: return
+
+            val normalizedX = target.centerX / frameWidth.toFloat() - 0.5f
+            val normalizedY = target.centerY / frameHeight.toFloat() - 0.5f
+            val screen = getScreenSize()
+
+            var deltaX = -normalizedX * screen.first * MOVE_GAIN
+            var deltaY = -normalizedY * screen.second * MOVE_GAIN
+
+            if (abs(deltaX) < DEAD_ZONE) deltaX = 0f
+            if (abs(deltaY) < DEAD_ZONE) deltaY = 0f
+            if (deltaX == 0f && deltaY == 0f) return
+
+            accessibility.drag(
+                deltaX.coerceIn(-MAX_MOVE, MAX_MOVE),
+                deltaY.coerceIn(-MAX_MOVE, MAX_MOVE)
+            )
+        } catch (t: Throwable) {
+            MainActivity.appendLog(this, "Steer falló\n${MainActivity.stackTrace(t)}")
+        }
+    }
+
+    private fun getScreenSize(): Pair<Int, Int> {
+        return try {
+            val wm = windowManager ?: getSystemService(WindowManager::class.java)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = wm.currentWindowMetrics.bounds
+                Pair(bounds.width().coerceAtLeast(1), bounds.height().coerceAtLeast(1))
+            } else {
+                @Suppress("DEPRECATION")
+                val metrics = DisplayMetrics().also {
+                    wm.defaultDisplay.getRealMetrics(it)
+                }
+                Pair(metrics.widthPixels.coerceAtLeast(1), metrics.heightPixels.coerceAtLeast(1))
+            }
+        } catch (_: Throwable) {
+            Pair(1, 1)
+        }
+    }
+
+    private fun installDisplayListener() {
+        try {
+            val manager = getSystemService(DisplayManager::class.java) ?: return
+            displayManager = manager
+
+            val listener = object : DisplayManager.DisplayListener {
+                override fun onDisplayAdded(displayId: Int) {}
+
+                override fun onDisplayRemoved(displayId: Int) {}
+
+                override fun onDisplayChanged(displayId: Int) {
+                    serviceHandler.post {
+                        try {
+                            if (mediaProjection != null && overlayView != null) {
+                                updateCaptureForCurrentScreen()
+                            }
+                        } catch (t: Throwable) {
+                            MainActivity.appendLog(
+                                this@OverlayService,
+                                "Cambio de pantalla falló\n${MainActivity.stackTrace(t)}"
+                            )
+                        }
+                    }
+                }
+            }
+
+            displayListener = listener
+            manager.registerDisplayListener(listener, serviceHandler)
+        } catch (t: Throwable) {
+            MainActivity.appendLog(this, "DisplayListener falló\n${MainActivity.stackTrace(t)}")
+        }
+    }
+
+    private fun releaseCapture() {
+        try {
+            virtualDisplay?.release()
+        } catch (_: Throwable) {
+        }
+        virtualDisplay = null
+
+        try {
+            imageReader?.close()
+        } catch (_: Throwable) {
+        }
+        imageReader = null
+
+        try {
+            reusableBitmap?.recycle()
+        } catch (_: Throwable) {
+        }
+        reusableBitmap = null
+        reusablePixels = IntArray(0)
+        bitmapWidth = 0
+        bitmapHeight = 0
+        pixelWidth = 0
+        pixelHeight = 0
+    }
+
+    private fun fail(message: String) {
+        MainActivity.appendLog(this, message)
+        serviceHandler.post {
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        }
+        stopSelf()
+    }
+
     override fun onDestroy() {
-        virtualDisplay?.release()
-        reader?.close()
-        projection?.stop()
-        buffer?.recycle()
-        overlay?.let { runCatching { wm?.removeView(it) } }
-        thread?.quitSafely()
+        try {
+            displayListener?.let { listener ->
+                displayManager?.unregisterDisplayListener(listener)
+            }
+        } catch (_: Throwable) {
+        }
+
+        releaseCapture()
+
+        try {
+            mediaProjection?.stop()
+        } catch (_: Throwable) {
+        }
+        mediaProjection = null
+
+        try {
+            overlayView?.let { windowManager?.removeView(it) }
+        } catch (_: Throwable) {
+        }
+        overlayView = null
+
+        try {
+            frameThread?.quitSafely()
+        } catch (_: Throwable) {
+        }
+
+        frameThread = null
+        frameHandler = null
         super.onDestroy()
     }
 }
@@ -500,33 +907,37 @@ class OverlayService : Service() {
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        private const val CRASH_FILE_NAME = "aimcrash.txt"
+        private const val FILE_NAME = "aimcrash.txt"
 
         @Volatile
-        private var crashFileUri: Uri? = null
+        private var logUri: Uri? = null
 
         private val logLock = Any()
 
-        fun throwableToString(t: Throwable): String {
-            return StringWriter().use { sw ->
-                PrintWriter(sw).use { pw ->
-                    t.printStackTrace(pw)
+        fun stackTrace(error: Throwable): String {
+            return try {
+                StringWriter().use { stringWriter ->
+                    PrintWriter(stringWriter).use { printWriter ->
+                        error.printStackTrace(printWriter)
+                    }
+                    stringWriter.toString()
                 }
-                sw.toString()
+            } catch (_: Throwable) {
+                error.toString()
             }
         }
 
-        fun appendAimLog(context: Context, text: String) {
+        fun appendLog(context: Context, text: String) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
 
-            runCatching {
+            try {
                 synchronized(logLock) {
                     val resolver = context.applicationContext.contentResolver
-                    var uri = crashFileUri
+                    var uri = logUri
 
                     if (uri == null) {
                         val values = ContentValues().apply {
-                            put(MediaStore.Downloads.DISPLAY_NAME, CRASH_FILE_NAME)
+                            put(MediaStore.Downloads.DISPLAY_NAME, FILE_NAME)
                             put(MediaStore.Downloads.MIME_TYPE, "text/plain")
                             put(
                                 MediaStore.Downloads.RELATIVE_PATH,
@@ -541,9 +952,9 @@ class MainActivity : AppCompatActivity() {
                         )
 
                         if (uri != null) {
-                            crashFileUri = uri
+                            logUri = uri
                             resolver.update(
-                                uri!!,
+                                uri,
                                 ContentValues().apply {
                                     put(MediaStore.Downloads.IS_PENDING, 0)
                                 },
@@ -553,31 +964,38 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
 
-                    uri?.let { target ->
-                        resolver.openOutputStream(target, "wa")?.bufferedWriter()?.use { writer ->
-                            writer.appendLine("[${
-                                java.text.SimpleDateFormat(
+                    uri?.let { targetUri ->
+                        resolver.openOutputStream(targetUri, "wa")
+                            ?.bufferedWriter()
+                            ?.use { writer ->
+                                val date = SimpleDateFormat(
                                     "yyyy-MM-dd HH:mm:ss.SSS",
-                                    java.util.Locale.US
-                                ).format(java.util.Date())
-                            }] $text")
-                            writer.flush()
-                        }
+                                    Locale.US
+                                ).format(Date())
+
+                                writer.append("[$date] ")
+                                writer.appendLine(text)
+                            }
                     }
                 }
+            } catch (_: Throwable) {
             }
         }
 
-        fun installCrashHandler(context: Context) {
+        fun installGlobalCrashHandler(context: Context) {
             val appContext = context.applicationContext
 
             Thread.setDefaultUncaughtExceptionHandler { _, throwable ->
-                appendAimLog(
+                appendLog(
                     appContext,
-                    "CRASH GLOBAL\n${throwableToString(throwable)}"
+                    "CRASH GLOBAL\n${stackTrace(throwable)}"
                 )
 
-                android.os.Process.killProcess(android.os.Process.myPid())
+                try {
+                    android.os.Process.killProcess(android.os.Process.myPid())
+                } catch (_: Throwable) {
+                }
+
                 exitProcess(10)
             }
         }
@@ -585,100 +1003,163 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var projectionManager: MediaProjectionManager
 
-    private val notifPerm = registerForActivityResult(
+    private val notificationPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { }
 
-    private val captureLauncher = registerForActivityResult(
+    private val projectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        val data = result.data
-        if (result.resultCode == RESULT_OK && data != null) {
-            val i = Intent(this, OverlayService::class.java).apply {
-                putExtra(OverlayService.EXTRA_RESULT_CODE, result.resultCode)
-                putExtra(OverlayService.EXTRA_RESULT_DATA, data)
+        try {
+            if (result.resultCode != RESULT_OK || result.data == null) {
+                showToast("Captura cancelada")
+                appendLog(this, "Captura cancelada por el usuario")
+                return@registerForActivityResult
             }
-            startForegroundService(i)
-            finish()
+
+            if (!Settings.canDrawOverlays(this)) {
+                showToast("Falta permiso de superposición")
+                appendLog(this, "Activity: falta permiso de superposición")
+                return@registerForActivityResult
+            }
+
+            if (AimAccessibilityService.instance == null) {
+                showToast("Activá Accesibilidad primero")
+                appendLog(this, "Activity: accesibilidad no conectada")
+                return@registerForActivityResult
+            }
+
+            val serviceIntent = Intent(this, OverlayService::class.java).apply {
+                putExtra(OverlayService.EXTRA_RESULT_CODE, result.resultCode)
+                putExtra(OverlayService.EXTRA_RESULT_DATA, result.data)
+            }
+
+            try {
+                startForegroundService(serviceIntent)
+                appendLog(this, "Activity: foreground service solicitado")
+            } catch (t: Throwable) {
+                appendLog(this, "Activity: startForegroundService falló\n${stackTrace(t)}")
+                showToast("No se pudo iniciar el servicio")
+            }
+        } catch (t: Throwable) {
+            appendLog(this, "Activity: resultado de captura falló\n${stackTrace(t)}")
+            showToast("Error de captura")
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        installCrashHandler(applicationContext)
+        installGlobalCrashHandler(applicationContext)
+        appendLog(this, "Activity creada")
 
-        projectionManager = getSystemService(MediaProjectionManager::class.java)
+        try {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } catch (t: Throwable) {
+            appendLog(this, "KEEP_SCREEN_ON falló\n${stackTrace(t)}")
+        }
+
+        projectionManager = try {
+            getSystemService(MediaProjectionManager::class.java)
+        } catch (t: Throwable) {
+            appendLog(this, "MediaProjectionManager falló\n${stackTrace(t)}")
+            throw t
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
+            try {
+                notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } catch (t: Throwable) {
+                appendLog(this, "Permiso notificación falló\n${stackTrace(t)}")
+            }
         }
 
-        val root = LinearLayout(this).apply {
+        setContentView(createContent())
+    }
+
+    private fun createContent(): View {
+        return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(56, 110, 56, 56)
-        }
+            setPadding(48, 80, 48, 48)
 
-        root.addView(TextView(this).apply {
-            text = "Aim Assist Overlay\n\n" +
-                "Hace los 5 pasos en orden. Los dos ultimos son obligatorios en HyperOS."
-            textSize = 15f
-        })
+            addView(TextView(this@MainActivity).apply {
+                text = "Aim Assist\n\n1. Concedé Superposición.\n2. Activá Accesibilidad.\n3. Tocá Iniciar."
+                textSize = 17f
+            })
 
-        root.addView(Button(this).apply {
-            text = "1. Superposicion"
-            setOnClickListener {
-                startActivity(
-                    Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:$packageName")
-                    )
-                )
-            }
-        })
-
-        root.addView(Button(this).apply {
-            text = "2. Accesibilidad"
-            setOnClickListener {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            }
-        })
-
-        root.addView(Button(this).apply {
-            text = "3. Autorrestart"
-            setOnClickListener {
-                val i = Intent().setComponent(
-                    ComponentName(
-                        "com.miui.securitycenter",
-                        "com.miui.permcenter.autostart.AutoStartManagementActivity"
-                    )
-                )
-                runCatching { startActivity(i) }
-            }
-        })
-
-        root.addView(Button(this).apply {
-            text = "4. Bateria sin restricciones"
-            setOnClickListener {
-                startActivity(
-                    Intent(
-                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                        Uri.parse("package:$packageName")
-                    )
-                )
-            }
-        })
-
-        root.addView(Button(this).apply {
-            text = "5. Iniciar"
-            setOnClickListener {
-                if (!Settings.canDrawOverlays(this@MainActivity)) {
-                    return@setOnClickListener
+            addView(Button(this@MainActivity).apply {
+                text = "1. Superposición"
+                setOnClickListener {
+                    try {
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:$packageName")
+                            )
+                        )
+                    } catch (t: Throwable) {
+                        appendLog(this@MainActivity, "Overlay settings falló\n${stackTrace(t)}")
+                        showToast("No se pudo abrir Superposición")
+                    }
                 }
-                captureLauncher.launch(projectionManager.createScreenCaptureIntent())
-            }
-        })
+            })
 
-        setContentView(root)
+            addView(Button(this@MainActivity).apply {
+                text = "2. Accesibilidad"
+                setOnClickListener {
+                    try {
+                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    } catch (t: Throwable) {
+                        appendLog(this@MainActivity, "Accessibility settings falló\n${stackTrace(t)}")
+                        showToast("No se pudo abrir Accesibilidad")
+                    }
+                }
+            })
+
+            addView(Button(this@MainActivity).apply {
+                text = "3. Iniciar"
+                setOnClickListener {
+                    startCapture()
+                }
+            })
+
+            addView(Button(this@MainActivity).apply {
+                text = "Detener"
+                setOnClickListener {
+                    try {
+                        stopService(Intent(this@MainActivity, OverlayService::class.java))
+                        showToast("Servicio detenido")
+                    } catch (t: Throwable) {
+                        appendLog(this@MainActivity, "Stop service falló\n${stackTrace(t)}")
+                    }
+                }
+            })
+        }
+    }
+
+    private fun startCapture() {
+        try {
+            if (!Settings.canDrawOverlays(this)) {
+                showToast("Concedé permiso de superposición")
+                return
+            }
+
+            if (AimAccessibilityService.instance == null) {
+                showToast("Activá el servicio de accesibilidad")
+                return
+            }
+
+            projectionLauncher.launch(projectionManager.createScreenCaptureIntent())
+        } catch (t: Throwable) {
+            appendLog(this, "Inicio de captura falló\n${stackTrace(t)}")
+            showToast("No se pudo pedir captura")
+        }
+    }
+
+    private fun showToast(message: String) {
+        try {
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        } catch (_: Throwable) {
+        }
     }
 }
